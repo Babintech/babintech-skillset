@@ -46,9 +46,12 @@ Clone this repository once, then install the packs your target project needs:
 
 # Preview changes without modifying the target repository
 ./scripts/install.sh --target /path/to/repo --packs core,backend-data --dry-run
+
+# Re-install / overwrite existing skill directories and AGENTS.md explicitly
+./scripts/install.sh --target /path/to/repo --packs core --with-agents-md --force
 ```
 
-Existing `AGENTS.md` files are never overwritten unless you explicitly pass `--force`.
+Existing skill directories and `AGENTS.md` files are never overwritten unless you explicitly pass `--force`. Without `--force`, attempting to install over an existing skill directory fails cleanly with an error before modifying any files.
 
 ## Mapping to Babintech Standards
 

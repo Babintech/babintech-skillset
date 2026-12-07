@@ -255,9 +255,16 @@ def validate_installer(discovered: dict[str, list[str]], errors: list[str]) -> N
         elif list(tmp_path.iterdir()):
             errors.append(f"install.sh --dry-run modified target directory: {list(tmp_path.iterdir())}")
 
-    # 5. Default install (core + agy) and AGENTS.md no-overwrite + --force overwrite
+    # 5. Default install (core + agy), safe refusal on existing skill dirs without --force,
+    #    AGENTS.md preservation without --force, and explicit overwrite with --force
     with tempfile.TemporaryDirectory(prefix="babintech-core-") as tmp:
         tmp_path = Path(tmp)
+        agents_file = tmp_path / "AGENTS.md"
+        sentinel = "# custom repo rules\n"
+        agents_file.write_text(sentinel, encoding="utf-8")
+
+        # Installing into a repo with a pre-existing AGENTS.md (but no skills yet) must succeed
+        # and leave AGENTS.md untouched without --force.
         res = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--with-agents-md"])
         if res.returncode != 0:
             errors.append(f"Default install failed (rc={res.returncode}): {res.stderr}")
@@ -268,24 +275,46 @@ def validate_installer(discovered: dict[str, list[str]], errors: list[str]) -> N
                     errors.append(f"Default install missing {target_skill}")
             if (tmp_path / ".claude").exists():
                 errors.append("Default agy install unexpectedly created .claude directory")
+            if agents_file.read_text(encoding="utf-8") != sentinel:
+                errors.append("install.sh overwrote existing AGENTS.md without --force")
 
-            agents_file = tmp_path / "AGENTS.md"
-            if not agents_file.is_file():
-                errors.append("--with-agents-md did not create AGENTS.md")
+            # Add a custom marker inside an installed skill directory and attempt re-install without --force.
+            sample_skill = sorted(discovered.get("core", []))[0]
+            marker_file = tmp_path / ".agents" / "skills" / sample_skill / "LOCAL_MARKER.txt"
+            marker_file.write_text("keep-me\n", encoding="utf-8")
+
+            res2 = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--with-agents-md"])
+            if res2.returncode == 0:
+                errors.append("Re-install over existing skill directories unexpectedly succeeded without --force")
+            elif "--force" not in res2.stderr:
+                errors.append(f"Re-install failure stderr should mention --force, got: {res2.stderr!r}")
+            if not marker_file.is_file():
+                errors.append("install.sh deleted existing skill directory contents without --force")
+            if agents_file.read_text(encoding="utf-8") != sentinel:
+                errors.append("Failed re-install modified AGENTS.md without --force")
+
+            # Explicit --force must overwrite both existing skill directories and AGENTS.md.
+            res3 = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--with-agents-md", "--force"])
+            if res3.returncode != 0:
+                errors.append(f"--force install failed (rc={res3.returncode}): {res3.stderr}")
             else:
-                sentinel = "# custom repo rules\n"
-                agents_file.write_text(sentinel, encoding="utf-8")
-                res2 = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--with-agents-md"])
-                if res2.returncode != 0:
-                    errors.append(f"Re-install failed (rc={res2.returncode}): {res2.stderr}")
-                elif agents_file.read_text(encoding="utf-8") != sentinel:
-                    errors.append("install.sh overwrote existing AGENTS.md without --force")
-
-                res3 = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--with-agents-md", "--force"])
-                if res3.returncode != 0:
-                    errors.append(f"--force install failed (rc={res3.returncode}): {res3.stderr}")
-                elif agents_file.read_text(encoding="utf-8") == sentinel:
+                if marker_file.exists():
+                    errors.append("install.sh --force did not cleanly replace existing skill directory")
+                if agents_file.read_text(encoding="utf-8") == sentinel:
                     errors.append("install.sh --force did not overwrite AGENTS.md")
+
+    # 5b. Symlink containment guard: .agents/skills pointing outside target must be rejected even with --force
+    with tempfile.TemporaryDirectory(prefix="babintech-escape-target-") as tmp, tempfile.TemporaryDirectory(
+        prefix="babintech-escape-outside-"
+    ) as outside:
+        tmp_path = Path(tmp)
+        (tmp_path / ".agents").mkdir()
+        (tmp_path / ".agents" / "skills").symlink_to(outside)
+        res_escape = run_cmd([str(INSTALL_SCRIPT), "--target", tmp, "--packs", "core", "--force"])
+        if res_escape.returncode == 0:
+            errors.append("install.sh allowed installation through symlink escaping target directory")
+        elif list(Path(outside).iterdir()):
+            errors.append("install.sh wrote files outside target directory via symlink")
 
     # 6. Multi-pack + all agents install
     with tempfile.TemporaryDirectory(prefix="babintech-all-") as tmp:
@@ -339,6 +368,7 @@ def validate_installer(discovered: dict[str, list[str]], errors: list[str]) -> N
             (["--target", tmp, "--agent", "bogus"], "invalid agent"),
             (["--target", tmp, "--packs", "all,core"], "all combined with pack"),
             (["--target", "/nonexistent/babintech/path"], "missing target dir"),
+            (["--target", "/"], "filesystem root target"),
             (["--unknown-flag"], "unknown flag"),
         ]
         for args, label in invalid_cases:
